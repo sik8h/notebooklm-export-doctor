@@ -1,0 +1,4 @@
+# Local-only files (STATE.md, drafts/, .github/) are intentionally
+# not included; setuptools does not add them by default.
+include CHANGELOG.md README.ja.md README.es.md
+recursive-include example *
