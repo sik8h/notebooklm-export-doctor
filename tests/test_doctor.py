@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import lzma
@@ -178,6 +179,109 @@ class DoctorTest(unittest.TestCase):
         r = ned.scan(self.root)
         self.assertIn("NED009", self.codes(r))
         self.assertEqual([f.path for f in r.files], ["real.md"])
+
+
+class UpgradeFixesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = self.tmp / "export"
+        self.root.mkdir()
+        (self.root / "a.md").write_bytes(b"hello\n")
+        (self.root / "bad.json").write_bytes(b"{oops")
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ned.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def set_version(self, path, version):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["version"] = version
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_older_manifest_is_accepted_and_still_finds_damage(self):
+        (self.root / "bad.json").unlink()
+        manifest = self.tmp / "manifest.json"
+        self.assertEqual(self.run_main(
+            "snapshot", str(self.root), "-o", str(manifest))[0], 0)
+        self.set_version(manifest, "0.1.0")
+        check = ("check", str(self.root), "-m", str(manifest))
+        self.assertEqual(self.run_main(*check)[0], 0)
+        (self.root / "a.md").write_bytes(b"damaged\n")
+        rc, out, _ = self.run_main(*check)
+        self.assertEqual(rc, 1)
+        self.assertIn("NED007", out)
+
+    def test_manifest_as_written_by_0_1_0(self):
+        # 0.1.0 recorded no links section.
+        (self.root / "bad.json").unlink()
+        manifest = self.tmp / "manifest.json"
+        manifest.write_text(json.dumps({
+            "tool": "notebooklm-export-doctor", "version": "0.1.0",
+            "file_count": 1, "total_bytes": 6,
+            "files": [{"path": "a.md", "size": 6, "sha256":
+                       hashlib.sha256(b"hello\n").hexdigest()}],
+        }), encoding="utf-8")
+        rc, _, err = self.run_main(
+            "check", str(self.root), "-m", str(manifest))
+        self.assertEqual(rc, 0, err)
+
+    def test_older_baseline_is_accepted(self):
+        baseline = self.tmp / "baseline.json"
+        self.run_main("check", str(self.root),
+                      "--write-baseline", str(baseline))
+        self.set_version(baseline, "0.1.0")
+        rc, _, err = self.run_main(
+            "check", str(self.root), "--baseline", str(baseline))
+        self.assertEqual(rc, 0, err)
+
+    def test_unknown_versions_are_refused(self):
+        manifest = self.tmp / "manifest.json"
+        self.run_main("snapshot", str(self.root), "-o", str(manifest),
+                      "--fail-on", "never")
+        major, minor, patch = ned._version_tuple(ned.__version__)
+        for version in (f"{major}.{minor}.{patch + 1}",
+                        f"{major + 1}.0.0", "0.0.9", "0.1", "0.1.0rc1",
+                        "", None, 1, ["0.1.0"], "0.1.0\n"):
+            with self.subTest(version=version):
+                self.set_version(manifest, version)
+                rc, _, err = self.run_main(
+                    "check", str(self.root), "-m", str(manifest))
+                self.assertEqual(rc, 2)
+                self.assertIn("manifest version", err)
+
+    def test_zip_bomb_is_reported_without_decompressing(self):
+        (self.root / "bad.json").unlink()
+        with zipfile.ZipFile(self.root / "bomb.zip", "w",
+                             zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("zeros.bin", bytes(4_000_000))
+        with mock.patch.object(ned, "MAX_ZIP_EXPANDED_BYTES", 1_000_000), \
+                mock.patch.object(zipfile.ZipFile, "testzip",
+                                  side_effect=AssertionError):
+            result = ned.scan(self.root)
+        self.assertEqual(
+            [(f.code, f.severity, f.path) for f in result.findings],
+            [("NED004", "warning", "bomb.zip")])
+        self.assertIn("4000000 bytes", result.findings[0].message)
+
+    def test_large_ordinary_zip_is_still_checked(self):
+        # Over the size limit but not compressed: CRCs are verified.
+        (self.root / "bad.json").unlink()
+        path = self.root / "media.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("audio.bin", b"\x55" * 2_000_000)
+        with mock.patch.object(ned, "MAX_ZIP_EXPANDED_BYTES", 1_000_000):
+            self.assertEqual(ned.scan(self.root).findings, [])
+            data = bytearray(path.read_bytes())
+            data[1_000_000] ^= 1
+            path.write_bytes(data)
+            findings = ned.scan(self.root).findings
+        self.assertEqual([(f.code, f.severity) for f in findings],
+                         [("NED004", "error")])
 
 
 if __name__ == "__main__":
@@ -831,14 +935,17 @@ class LocalFix5Test(unittest.TestCase):
         for argv in (["check", str(self.root)],
                      ["check", str(self.root), "--format", "json"],
                      ["--help"], ["--version"]):
-            with self.subTest(argv=argv):
-                with open("/dev/full", "wb") as full:
-                    proc = subprocess.run(
-                        [sys.executable, cli, *argv],
-                        stdout=full, stderr=subprocess.PIPE)
-                self.assertEqual(proc.returncode, 2, proc.stderr)
-                self.assertIn(b"error:", proc.stderr)
-                self.assertNotIn(b"Exception ignored", proc.stderr)
+            # Unbuffered, the write itself fails instead of the flush.
+            for unbuffered in ("", "1"):
+                with self.subTest(argv=argv, unbuffered=unbuffered):
+                    env = {**os.environ, "PYTHONUNBUFFERED": unbuffered}
+                    with open("/dev/full", "wb") as full:
+                        proc = subprocess.run(
+                            [sys.executable, cli, *argv], env=env,
+                            stdout=full, stderr=subprocess.PIPE)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn(b"error:", proc.stderr)
+                    self.assertNotIn(b"Exception ignored", proc.stderr)
         # Same when the failing stream is stderr itself.
         with open("/dev/full", "wb") as full:
             proc = subprocess.run(
@@ -887,6 +994,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertNotIn(("NED015", "within.pdf"), self.pairs(r))
         self.assertIn(("NED015", "beyond.pdf"), self.pairs(r))
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_link_target_percent_escaping_no_collision(self):
         self.assertEqual(ned._encode_surrogates("%FF"), "%25FF")
         self.assertEqual(ned._encode_surrogates("\udcff"), "%FF")
@@ -928,6 +1036,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertIn("stored uncompressed", msg)
         self.assertNotIn(("NED004", "stored.epub"), self.pairs(r))
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_new_manifest_respects_umask(self):
         self.write("a.md", "hi")
         out = Path(self.tmp.name) / "m.json"
@@ -947,6 +1056,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out2.stat().st_mode & 0o777, 0o644)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_existing_manifest_permissions_preserved(self):
         self.write("a.md", "hi")
         out = Path(self.tmp.name) / "m.json"
@@ -1035,6 +1145,7 @@ class SarifFormatTest(unittest.TestCase):
         self.assertEqual(result["locations"][0]["physicalLocation"]
                          ["artifactLocation"]["uri"], ".")
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_uri_percent_encodes_unsafe_characters(self):
         # Empty files -> NED001 findings carrying each tricky name.
         (self.root / "a b#c%d?.md").write_text("")
@@ -2050,6 +2161,7 @@ class ObservationHardeningTest(unittest.TestCase):
         self.assertNotIn("\x01", gh)
         self.assertNotIn("\x7f", gh)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_windows_reserved_and_trailing_names_warn_ned017(self):
         for name in ("CON.md", "aux.txt", "com1", "LPT9.md",
                      "note .md", "trailing.", "space "):
@@ -2310,6 +2422,7 @@ class ObservationHardeningTest(unittest.TestCase):
         data = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual([e["path"] for e in data["files"]], ["a.json"])
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_windows_forbidden_chars_and_superscript_reserved_ned017(self):
         names = ("a:b.md", "a*b.md", "a?b.md", "a<b>.md", "a|b.md",
                  'a"b.md', "a\\b.md", "note.md:stream",
@@ -2326,6 +2439,7 @@ class ObservationHardeningTest(unittest.TestCase):
                if f.path == "note.md:stream"][0]
         self.assertIn("alternate data stream", ads)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_control_char_filename_warns_ned017(self):
         # Windows forbids 0x01-0x1F in names, like the punctuation
         # above; DEL (0x7F) is outside that range and stays clean.
@@ -2597,7 +2711,7 @@ class ObservationHardeningTest(unittest.TestCase):
         self.assertNotIn("NED003", out)
         # Manifest and baseline parsing share the strict loader.
         (self.root / "a.json").unlink()
-        (self.root / "a.md").write_text("hi\n")
+        (self.root / "a.md").write_bytes(b"hi\n")
         manifest = self.root / "manifest.json"
         rc, _, _ = self.run_main(
             "snapshot", str(self.root), "-o", str(manifest))
@@ -2664,6 +2778,7 @@ class ObservationHardeningTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("NED006", out)
 
+    @unittest.skipIf(os.name == "nt", "Windows strips these endings")
     def test_trailing_space_or_dot_name_still_content_checked(self):
         # Windows strips trailing spaces/dots, so the extension
         # before them decides the content check; previously only
@@ -2686,7 +2801,8 @@ class ObservationHardeningTest(unittest.TestCase):
 
     def test_zip_empty_member_name_is_ned004(self):
         with zipfile.ZipFile(self.root / "empty-name.zip", "w") as zf:
-            zf.writestr("", "x")
+            # A ZipInfo, because writestr("") itself fails before 3.12.
+            zf.writestr(zipfile.ZipInfo(""), "x")
             zf.writestr("ok.txt", "y")
         with zipfile.ZipFile(self.root / "good.zip", "w") as zf:
             zf.writestr("ok.txt", "y")

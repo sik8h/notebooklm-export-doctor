@@ -111,6 +111,15 @@ CHUNK_SIZE = 256 * 1024
 MAX_JSON_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 MAX_BASELINE_BYTES = 64 * 1024 * 1024
+# CRC-checking a ZIP decompresses every member. A real archive that
+# expands to more than this is still checked in full; one that also
+# expands this many times over its own size is a decompression bomb
+# (DEFLATE reaches 1000x), which would keep the check busy for hours.
+MAX_ZIP_EXPANDED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP_EXPANSION_RATIO = 100
+# Oldest release whose manifests and baselines mean the same thing to
+# this one. Raise it when either format changes incompatibly.
+OLDEST_COMPATIBLE_VERSION = (0, 1, 0)
 BASELINE_STALE_CODE = "NED016"
 # Baseline entries may only name a check this tool can emit.
 # Anything else (NED000, NED019, lowercase, padded spellings) is a
@@ -332,6 +341,36 @@ def _load_json_file(path: Path, max_bytes: int = MAX_JSON_BYTES,
             "limit; content was not checked")
     parts = list(_iter_decoded_chunks(path, chunk_size, max_bytes))
     return _strict_json_loads("".join(parts))
+
+
+def _version_tuple(version) -> tuple | None:
+    """(major, minor, patch) of an X.Y.Z string, else None."""
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})",
+                         version)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _version_problem(version) -> str | None:
+    """Why a file written by this tool's `version` cannot be read.
+
+    Files from an older compatible release are fine: refusing them
+    would force users to record a new reference after every upgrade,
+    baking in whatever got damaged since the last one. A newer
+    release may have changed the format, so it is not guessed at.
+    """
+    parsed = _version_tuple(version)
+    if parsed is None:
+        return (f"version {version!r} does not match this tool "
+                f"({__version__}): it is missing or not valid")
+    if parsed > _version_tuple(__version__):
+        return (f"version {version!r} does not match this tool "
+                f"({__version__}): it is newer; upgrade the tool")
+    if parsed < OLDEST_COMPATIBLE_VERSION:
+        return (f"version {version!r} does not match this tool "
+                f"({__version__}): it is too old; record it again")
+    return None
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -686,6 +725,19 @@ def _zip_member_special_kind(info: zipfile.ZipInfo):
     return None
 
 
+def _zip_bomb_size(zf: zipfile.ZipFile, archive_size: int) -> int:
+    """Total expanded size if the archive looks like a bomb, else 0.
+
+    zipfile never reads a member past its declared size, so the
+    declared sizes bound the work a CRC check would do.
+    """
+    expanded = sum(info.file_size for info in zf.infolist())
+    if expanded > MAX_ZIP_EXPANDED_BYTES and \
+            expanded > archive_size * MAX_ZIP_EXPANSION_RATIO:
+        return expanded
+    return 0
+
+
 def _pdf_has_eof(fh, size: int) -> bool:
     """Search backwards for %%EOF, at most PDF_EOF_SEARCH_BYTES.
 
@@ -956,7 +1008,9 @@ def scan(root: Path, exclude: set | None = None,
                         epub_mimetype_compressed = \
                             zf.getinfo("mimetype").compress_type != \
                             zipfile.ZIP_STORED
-                    bad = None if missing else zf.testzip()
+                    bomb_size = _zip_bomb_size(zf, size)
+                    bad = None if missing or bomb_size \
+                        else zf.testzip()
                 if has_empty_member:
                     result.findings.append(Finding(
                         "NED004", "error", rel,
@@ -1019,6 +1073,13 @@ def scan(root: Path, exclude: set | None = None,
                 elif bad is not None:
                     result.findings.append(Finding(
                         "NED004", "error", rel, f"corrupt ZIP member: {bad}"))
+                if bomb_size:
+                    result.findings.append(Finding(
+                        "NED004", "warning", rel,
+                        f"ZIP expands to {bomb_size} bytes, over "
+                        f"{MAX_ZIP_EXPANSION_RATIO} times its own size; "
+                        "possible decompression bomb, so member CRCs "
+                        "were not checked"))
                 for member in escaping_members:
                     result.findings.append(Finding(
                         "NED018", "warning", rel,
@@ -1219,7 +1280,7 @@ def load_baseline(path: Path) -> list:
     ``code`` is not one of NED001--NED018 -- raises BaselineError,
     which the CLI reports as a usage error (exit 2) instead of
     guessing.
-    Regenerate with ``--write-baseline`` to fix a version mismatch.
+    A baseline from an older compatible version is accepted.
     """
     if _is_symlink(path) or not path.exists() or \
             not stat.S_ISREG(path.lstat().st_mode):
@@ -1253,11 +1314,9 @@ def _baseline_entries(data, path: Path) -> list:
         raise BaselineError(
             f"baseline {path} was written by {data.get('tool')!r}, "
             "not notebooklm-export-doctor")
-    if data.get("version") != __version__:
-        raise BaselineError(
-            f"baseline {path}: version {data.get('version')!r} does "
-            f"not match this tool ({__version__}); regenerate it "
-            "with --write-baseline")
+    problem = _version_problem(data.get("version"))
+    if problem:
+        raise BaselineError(f"baseline {path}: {problem}")
     entries = data.get("findings")
     if not isinstance(entries, list):
         raise BaselineError(
@@ -1942,20 +2001,18 @@ def cmd_check(args) -> int:
             print("error: manifest schema is invalid", file=sys.stderr)
             return 2
         # Like a baseline written by another tool, a manifest that
-        # does not name this tool and this version is refused
-        # instead of guessed at: silently comparing against a
-        # foreign or stale-format file list could report a clean
-        # folder that was never actually verified.
+        # does not name this tool and a compatible version is
+        # refused instead of guessed at: silently comparing against
+        # a foreign or unknown-format file list could report a
+        # clean folder that was never actually verified.
         if manifest.get("tool") != "notebooklm-export-doctor":
             print("error: manifest was written by "
                   f"{manifest.get('tool')!r}, not "
                   "notebooklm-export-doctor", file=sys.stderr)
             return 2
-        if manifest.get("version") != __version__:
-            print("error: manifest version "
-                  f"{manifest.get('version')!r} does not match this "
-                  f"tool ({__version__}); re-run snapshot",
-                  file=sys.stderr)
+        problem = _version_problem(manifest.get("version"))
+        if problem:
+            print(f"error: manifest {problem}", file=sys.stderr)
             return 2
         # generated_at is informational (snapshot does not write
         # one), but if present it must be the ISO 8601 date-time
@@ -2129,8 +2186,19 @@ def _path_arg(option: str):
     return validate
 
 
+class _Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        # argparse ignores a failed write. With buffered output the
+        # failure still surfaces in _flush_output, but unbuffered
+        # (PYTHONUNBUFFERED=1, common in containers and CI) it was
+        # lost and --help/--version exited 0 without printing. Let
+        # main() turn it into exit code 2 instead.
+        if message:
+            (file or sys.stderr).write(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="notebooklm-export-doctor",
         description="Offline integrity checker for exported NotebookLM folders. "
                     "No login, no network.")

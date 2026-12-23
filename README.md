@@ -40,9 +40,11 @@ python3 notebooklm_export_doctor.py check ./my-notebook-export --baseline baseli
 
 `check --manifest PATH` (`-m`) verifies the folder against a
 manifest recorded by `snapshot`. A manifest whose `tool` is
-missing or names another tool, or whose `version` does not match
-this tool, is refused with exit `2` (re-run `snapshot`) instead
-of being compared against, and so is a manifest with an entry
+missing or names another tool, or whose `version` is missing or
+newer than this tool, is refused with exit `2` instead
+of being compared against (manifests from older versions keep
+working, so there is no need to re-run `snapshot` after an
+upgrade), and so is a manifest with an entry
 whose `path` is empty or `.` (the folder itself), whose file
 entry `sha256` is not a 64-character lowercase hex digest, whose
 link entry has an empty or missing `target` (or a special-file
@@ -132,8 +134,8 @@ finding are reported once, aggregated, as NED016 info so stale
 entries can be pruned; that notice is never recorded into a new
 baseline. A missing or malformed baseline file is a usage error
 (exit `2`), as is a baseline whose `tool` is missing or names
-another tool, whose `version` is missing or does
-not match this tool (regenerate it with `--write-baseline`), or
+another tool, whose `version` is missing or newer than this tool
+(baselines from older versions keep working), or
 with an entry whose `code` is not one of NED001–NED018 (so
 `NED999`, lowercase `ned001`, and padded spellings are refused
 instead of being treated as stale entries), or a JSON check
@@ -209,6 +211,9 @@ with an empty name, or a member name containing a NUL byte
 (which readers truncate at, so the rest of the name is lost)
 or another control character, in any
 ZIP-family format (including plain `.zip`) is NED004).
+An archive that would expand to over 1 GiB and over 100 times its
+own size looks like a decompression bomb: its CRCs are not checked
+and it gets a NED004 warning instead.
 Member names that would escape the extraction folder (`../` or
 absolute paths), members recorded as Unix symbolic links
 (which an extractor restoring the link could then write
@@ -252,8 +257,9 @@ NotebookLM에서 내보내거나 동기화한 폴더가 온전한지 오프라�
 3.9 이상이 필요합니다. 먼저
 `snapshot`으로 목록을 기록하고, 나중에 `check -m manifest.json`으로
 누락·변경·추가·깨진 파일을 확인하세요. 매니페스트의 `tool`이
-없거나 다른 도구를 가리키거나 `version`이 이 도구와 다르면
-비교하지 않고 종료 코드 2로 거부하니 `snapshot`을 다시 실행하세요.
+없거나 다른 도구를 가리키거나 `version`이 없거나 이 도구보다 새로우면
+비교하지 않고 종료 코드 2로 거부합니다. 이전 버전이 만든 매니페스트는
+그대로 쓸 수 있어, 업그레이드했다고 `snapshot`을 다시 실행할 필요가 없습니다.
 항목의 `path`가 비어 있거나 `.`(폴더 자체)이거나, 파일 항목의
 `sha256`이 64자 소문자 16진수 다이제스트가 아니거나, 링크 항목의
 `target`이 비어 있거나 없거나(특수 파일 항목에 문자열 `target`이
@@ -305,6 +311,8 @@ EPUB는 `mimetype`과 `META-INF/container.xml`) 존재까지만
 다른 멤버 경로가 충돌하거나, 빈 멤버 이름이 있거나, 멤버
 이름에 NUL 바이트(읽는 쪽이 거기서 이름을 잘라 뒷부분이
 사라집니다)나 그 밖의 제어문자가 들어 있어도 NED004입니다).
+풀었을 때 1 GiB를 넘고 자기 크기의 100배도 넘는 파일은 압축 폭탄으로
+보고 CRC를 검사하지 않는 대신 NED004 경고를 냅니다.
 ZIP 계열
 파일(일반 `.zip` 포함)에서 추출 폴더를 벗어나는 멤버 경로
 (`../`·절대 경로), Unix 심볼릭 링크로 기록된 멤버(링크를
@@ -331,8 +339,8 @@ ZIP 계열
 발견을 항목당 1개씩 억제해 새 문제만 실패하게 할 수 있습니다.
 억제 개수는 모든 형식에 표시되고, 더 이상 맞지 않는 낡은 항목은
 NED016 정보로 한 번에 알려주며, 잘못된 기준선 파일과 `tool`이
-없거나 다른 도구를 가리키거나 `version`이 없거나 이 도구와
-다른 기준선, 항목 `code`가 NED001–NED018 중 하나가 아닌
+없거나 다른 도구를 가리키거나 `version`이 없거나 이 도구보다
+새로운 기준선(이전 버전의 기준선은 그대로 쓸 수 있습니다), 항목 `code`가 NED001–NED018 중 하나가 아닌
 기준선(`NED999`, 소문자 `ned001`, 공백이 붙은 표기 포함)은
 낡은 항목으로 처리하지 않고 종료 코드 2로 거부하니
 `--write-baseline`으로 다시 기록하세요. JSON 검사 보고서나

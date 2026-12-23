@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Manifests and baselines written by an older version (0.1.0 or
+  later) are accepted. Previously every upgrade refused them, and
+  recording them again would have accepted whatever had been damaged
+  since. A missing, malformed, or newer version is still refused
+  (exit 2).
+- A ZIP-family file that would expand to over 1 GiB and over 100
+  times its own size is reported as a NED004 warning (possible
+  decompression bomb) without checking its CRCs, instead of keeping
+  the check busy for hours. Other archives are checked in full as
+  before, whatever their size.
+- `--help` and `--version` exit 2 when their output cannot be
+  written and Python runs unbuffered (`PYTHONUNBUFFERED=1`);
+  previously they exited 0 without printing anything.
+- The tests run in CI on Linux and Windows with Python 3.9 and 3.13.
+
 ## 0.2.0 - 2026-12-21
 
 - Scanning a deeply nested tree is no longer cubic in its
