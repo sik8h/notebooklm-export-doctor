@@ -994,6 +994,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertNotIn(("NED015", "within.pdf"), self.pairs(r))
         self.assertIn(("NED015", "beyond.pdf"), self.pairs(r))
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_link_target_percent_escaping_no_collision(self):
         self.assertEqual(ned._encode_surrogates("%FF"), "%25FF")
         self.assertEqual(ned._encode_surrogates("\udcff"), "%FF")
@@ -1035,6 +1036,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertIn("stored uncompressed", msg)
         self.assertNotIn(("NED004", "stored.epub"), self.pairs(r))
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_new_manifest_respects_umask(self):
         self.write("a.md", "hi")
         out = Path(self.tmp.name) / "m.json"
@@ -1054,6 +1056,7 @@ class LocalFix6Test(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out2.stat().st_mode & 0o777, 0o644)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_existing_manifest_permissions_preserved(self):
         self.write("a.md", "hi")
         out = Path(self.tmp.name) / "m.json"
